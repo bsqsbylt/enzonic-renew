@@ -6,3 +6,4 @@ storage-state*.json
 slim-storage-state.json
 auth-state*.json
 .Secrets
+debug/

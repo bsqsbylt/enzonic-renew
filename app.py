@@ -23,6 +23,9 @@ IS_PROXY     = os.environ.get("IS_PROXY", "false").lower() == "true"
 PROXY_SERVER = os.environ.get("PROXY_SERVER", "").strip() or "http://127.0.0.1:1080"
 HEADLESS     = os.environ.get("HEADLESS", "false").lower() == "true"
 
+# 调试截图目录（浏览器登录每个关键步骤都会落盘一张，CI 里作为 artifact 上传）
+DEBUG_DIR    = os.environ.get("DEBUG_DIR") or "debug"
+
 BJ_TZ = datetime.timezone(datetime.timedelta(hours=8))
 
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -326,6 +329,37 @@ def wait_turnstile_present(sb, timeout=10):
     return False
 
 
+SHOT_STATE_JS = """
+var inputs = [];
+var list = document.querySelectorAll('input');
+for (var i = 0; i < list.length; i++) {
+    var e = list[i];
+    inputs.push((e.id || e.name || '?') + '/' + e.type + '/' + (e.offsetParent !== null ? 'vis' : 'hid'));
+}
+var btns = [];
+var bs = document.querySelectorAll('button');
+for (var j = 0; j < bs.length && j < 12; j++) {
+    var t = (bs[j].innerText || '').replace(/\\s+/g, ' ').trim();
+    if (t) btns.push(t.slice(0, 24));
+}
+var body = (document.body.innerText || '').replace(/\\s+/g, ' ').slice(0, 180);
+return location.pathname + ' | in:' + inputs.join(',') + ' | btn:' + btns.join(',') + ' | ' + body;
+"""
+
+
+def shot(sb, tag):
+    """保存调试截图，并把当前页面状态打进日志；失败不影响主流程。"""
+    try:
+        os.makedirs(DEBUG_DIR, exist_ok=True)
+        path = os.path.abspath(os.path.join(DEBUG_DIR, f"{tag}.png"))
+        sb.driver.save_screenshot(path)
+        log(f"📸 {tag}: {js(sb, SHOT_STATE_JS, '')}")
+        return path
+    except Exception as exc:
+        log(f"⚠️ 截图失败({tag}): {type(exc).__name__}: {str(exc)[:120]}")
+        return ""
+
+
 def _activate_window():
     if os.name == "nt":
         return
@@ -438,14 +472,21 @@ def browser_login():
             sb.open(f"{BASE_URL}/auth/login")
             sb.wait_for_ready_state_complete()
             sb.sleep(4)
+            shot(sb, "01-login")
 
             if sb.is_element_present("#identifier-field"):
                 log("📧 填写邮箱...")
                 sb.type("#identifier-field", EMAIL)
                 sb.sleep(1)
+                shot(sb, "02-email")
                 if sb.is_element_present("#password-field"):
                     log("🔑 填写密码...")
+                    shot(sb, "03-before-password")
                     sb.type("#password-field", PASSWORD)
+                    sb.sleep(1)
+                    shot(sb, "03-password")
+                else:
+                    shot(sb, "03-no-password-field")
                 sb.sleep(1)
                 if wait_turnstile_present(sb, timeout=6):
                     if not solve_turnstile(sb):
@@ -454,15 +495,20 @@ def browser_login():
                     sb.click('button:contains("Continue")', timeout=8)
                 except Exception:
                     sb.click('button[type="submit"]', timeout=8)
+                shot(sb, "04-submit")
             else:
                 log("↪️ 切换到面板账号密码表单")
                 sb.click('button:contains("panel username")', timeout=8)
                 sb.sleep(2)
+                shot(sb, "01-classic-form")
                 sb.type("#user", EMAIL)
                 sb.type("#password", PASSWORD)
                 sb.click('button:contains("Sign in")', timeout=8)
+                shot(sb, "04-classic-submit")
 
             deadline = time.time() + 120
+            next_shot = time.time() + 15
+            shots = 0
             while time.time() < deadline:
                 if wait_turnstile_present(sb, timeout=2):
                     solve_turnstile(sb, timeout=45)
@@ -471,14 +517,20 @@ def browser_login():
                     break
                 if sb.is_element_present("text:Invalid") or sb.is_element_present("text:incorrect"):
                     break
+                if shots < 6 and time.time() >= next_shot:
+                    shots += 1
+                    shot(sb, f"05-wait-{shots}")
+                    next_shot = time.time() + 15
                 sb.sleep(3)
 
             sb.sleep(2)
+            shot(sb, "06-final")
             cookies = sb.driver.get_cookies() or []
             log(f"🍪 浏览器登录结束，URL: {sb.get_current_url()}")
             return cookies
         except Exception as exc:
             log(f"❌ 浏览器登录异常: {type(exc).__name__}: {str(exc)[:200]}")
+            shot(sb, "99-error")
             return []
 
 
