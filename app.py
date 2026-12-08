@@ -1,0 +1,640 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+
+import os, re, sys, json, time, random, ctypes, subprocess, datetime, urllib.parse
+import requests
+
+for _stream in (sys.stdout, sys.stderr):
+    if hasattr(_stream, "reconfigure"):
+        try:
+            _stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+BASE_URL = "https://panel.enzonic.com"
+
+# 环境变量配置(可以直接私库在双引号里填写)
+EMAIL         = os.environ.get("EMAIL") or ""           # 邮箱必填，登录和通知使用
+PASSWORD      = os.environ.get("PASSWORD") or ""        # 登录密码必填
+TG_CHAT_ID    = os.environ.get("TG_CHAT_ID") or ""      # TG chat id,不填写不通知，需和bot token一起填写生效
+TG_BOT_TOKEN  = os.environ.get("TG_BOT_TOKEN") or ""    # TG bot token
+
+IS_PROXY     = os.environ.get("IS_PROXY", "false").lower() == "true"
+PROXY_SERVER = os.environ.get("PROXY_SERVER", "").strip() or "http://127.0.0.1:1080"
+HEADLESS     = os.environ.get("HEADLESS", "false").lower() == "true"
+
+BJ_TZ = datetime.timezone(datetime.timedelta(hours=8))
+
+UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36")
+
+
+def log(msg):
+    print(msg, flush=True)
+
+
+def mask_email(value):
+    if not value:
+        return "（未配置）"
+    if "@" in value:
+        name, domain = value.split("@", 1)
+        if len(name) > 4:
+            return f"{name[:2]}****{name[-2:]}@{domain}"
+        return f"{name}@{domain}"
+    return value[:2] + "****"
+
+
+def now_bj():
+    return datetime.datetime.now(BJ_TZ)
+
+
+def parse_dt(value):
+    if not value:
+        return None
+    try:
+        dt = datetime.datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except Exception:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=datetime.timezone.utc)
+    return dt
+
+
+def fmt_dt(value):
+    dt = parse_dt(value)
+    if not dt:
+        return "（未知）"
+    return dt.astimezone(BJ_TZ).strftime("%Y-%m-%d %H:%M")
+
+
+def fmt_left(seconds):
+    try:
+        seconds = int(seconds)
+    except Exception:
+        return "（未知）"
+    if seconds <= 0:
+        return "已到期"
+    days, rest = divmod(seconds, 86400)
+    hours, rest = divmod(rest, 3600)
+    minutes = rest // 60
+    if days:
+        return f"{days}天{hours}小时"
+    if hours:
+        return f"{hours}小时{minutes}分"
+    return f"{max(1, minutes)}分"
+
+
+def send_telegram(message):
+    if not TG_BOT_TOKEN or not TG_CHAT_ID:
+        log("⚠️ Telegram 未配置，跳过通知")
+        return
+    url = f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendMessage"
+    try:
+        requests.post(url, json={
+            "chat_id": TG_CHAT_ID,
+            "text": message,
+            "parse_mode": "HTML",
+            "disable_web_page_preview": True,
+        }, timeout=15)
+        log("✅ Telegram 通知已发送")
+    except Exception as exc:
+        log(f"❌ Telegram 发送失败: {exc}")
+
+
+def report(title, blocks):
+    lines = ["🎰 <b>Enzonic 续期报告</b>", f"📧 账号: <code>{mask_email(EMAIL)}</code>", ""]
+    lines.extend(blocks)
+    lines.append("")
+    lines.append(f"⏱ 执行时间: {now_bj().strftime('%Y-%m-%d %H:%M:%S')}")
+    text = "\n".join(lines)
+    log("---------- 报告 ----------")
+    log(text)
+    log("--------------------------")
+    send_telegram(text)
+
+
+class PanelError(Exception):
+    def __init__(self, message, status=None, payload=None):
+        super().__init__(message)
+        self.status = status
+        self.payload = payload or {}
+
+
+class Panel:
+    def __init__(self):
+        self.session = requests.Session()
+        self.session.headers.update({
+            "User-Agent": UA,
+            "Accept": "application/json",
+            "X-Requested-With": "XMLHttpRequest",
+            "Origin": BASE_URL,
+            "Referer": f"{BASE_URL}/",
+        })
+        if IS_PROXY:
+            self.session.proxies = {"http": PROXY_SERVER, "https": PROXY_SERVER}
+
+    def _sync_xsrf(self):
+        token = self.session.cookies.get("XSRF-TOKEN")
+        if token:
+            self.session.headers["X-XSRF-TOKEN"] = urllib.parse.unquote(token)
+        else:
+            self.session.headers.pop("X-XSRF-TOKEN", None)
+
+    def request(self, method, path, **kwargs):
+        self._sync_xsrf()
+        url = path if path.startswith("http") else BASE_URL + path
+        resp = self.session.request(method, url, timeout=40, **kwargs)
+        self._sync_xsrf()
+        return resp
+
+    def get(self, path, **kwargs):
+        return self.request("GET", path, **kwargs)
+
+    def post(self, path, json_body=None, **kwargs):
+        return self.request("POST", path, json=json_body, **kwargs)
+
+    def apply_cookies(self, cookies):
+        count = 0
+        for item in cookies or []:
+            if not isinstance(item, dict) or not item.get("name"):
+                continue
+            domain = (item.get("domain") or "panel.enzonic.com").lstrip(".")
+            self.session.cookies.set(item["name"], item.get("value", ""), domain=domain, path=item.get("path") or "/")
+            count += 1
+        log(f"🍪 已导入浏览器 cookie {count} 个")
+        return count > 0
+
+    def check_session(self):
+        try:
+            resp = self.get("/api/client?page=1&type=all")
+        except Exception as exc:
+            log(f"⚠️ 会话检查失败: {exc}")
+            return False
+        if resp.status_code != 200:
+            log(f"⚠️ 会话检查返回 HTTP {resp.status_code}")
+            return False
+        try:
+            data = resp.json()
+        except Exception:
+            return False
+        return isinstance(data, dict) and data.get("object") == "list"
+
+    def login_classic(self):
+        log("🔐 使用面板账号密码登录 (POST /auth/login)")
+        try:
+            self.get("/sanctum/csrf-cookie")
+            resp = self.post("/auth/login", {"user": EMAIL, "password": PASSWORD})
+        except Exception as exc:
+            log(f"❌ 登录请求异常: {exc}")
+            return False
+        try:
+            data = resp.json()
+        except Exception:
+            log(f"❌ 登录返回非 JSON (HTTP {resp.status_code}): {resp.text[:200]}")
+            return False
+        if resp.status_code >= 400:
+            detail = ""
+            errors = data.get("errors") if isinstance(data, dict) else None
+            if isinstance(errors, list) and errors:
+                detail = errors[0].get("detail") or errors[0].get("code") or ""
+            detail = detail or (data.get("error") or data.get("message") or "")
+            log(f"❌ 账号密码登录失败 (HTTP {resp.status_code}): {detail}")
+            return False
+        complete = data.get("complete", data.get("data", {}).get("complete")) if isinstance(data, dict) else False
+        if not complete:
+            log("⚠️ 登录未完成，可能需要 2FA 或改用 Clerk 登录")
+            return False
+        log("✅ 账号密码登录成功")
+        return True
+
+    def servers(self):
+        items, page = [], 1
+        while page <= 20:
+            resp = self.get(f"/api/client?page={page}&type=all")
+            if resp.status_code != 200:
+                raise PanelError(f"获取服务器列表失败 HTTP {resp.status_code}", resp.status_code)
+            data = resp.json()
+            batch = data.get("data") or []
+            items.extend(batch)
+            meta = (data.get("meta") or {}).get("pagination") or {}
+            total_pages = int(meta.get("total_pages") or 1)
+            if page >= total_pages or not batch:
+                break
+            page += 1
+        return [item.get("attributes", {}) for item in items]
+
+    def bot_status(self, uuid):
+        resp = self.get(f"/api/client/servers/{uuid}/bot")
+        if resp.status_code == 404:
+            return None
+        if resp.status_code != 200:
+            raise PanelError(f"读取续期状态失败 HTTP {resp.status_code}", resp.status_code)
+        data = resp.json()
+        return data if isinstance(data, dict) and data.get("object") == "discord_bot_status" else None
+
+    def renew(self, uuid, token):
+        resp = self.post(f"/api/client/servers/{uuid}/bot/renew", {"token": token})
+        try:
+            data = resp.json()
+        except Exception:
+            data = {}
+        if resp.status_code >= 400:
+            raise PanelError(
+                (data or {}).get("error") or (data or {}).get("message") or f"HTTP {resp.status_code}",
+                resp.status_code,
+                data if isinstance(data, dict) else {},
+            )
+        return data if isinstance(data, dict) else {}
+
+
+# ---------------- 浏览器兜底登录 (Clerk) ----------------
+
+TURNSTILE_TOKEN_JS = """
+try { if (window.turnstile && window.turnstile.getResponse) {
+        var t = window.turnstile.getResponse(); if (t) return t; } } catch (e) {}
+var el = document.querySelector('input[name="cf-turnstile-response"]');
+return el ? (el.value || '') : '';
+"""
+
+TURNSTILE_EXISTS_JS = """
+return document.querySelector(
+    'input[name="cf-turnstile-response"], iframe[src*="challenges.cloudflare.com"], .cf-turnstile'
+) !== null;
+"""
+
+TS_COORDS_JS = """
+function findWidget(root) {
+    var els = root.querySelectorAll(
+        'iframe[src*="challenges.cloudflare.com"], .cf-turnstile, [id*="cf-chl"]');
+    for (var i = 0; i < els.length; i++) {
+        var r = els[i].getBoundingClientRect();
+        if (r.width > 50 && r.height > 20) return els[i];
+    }
+    var all = root.querySelectorAll('*');
+    for (var j = 0; j < all.length; j++) {
+        if (all[j].shadowRoot) {
+            var f = findWidget(all[j].shadowRoot);
+            if (f) return f;
+        }
+    }
+    return null;
+}
+function boxFromTokenInput() {
+    var el = document.querySelector('input[name="cf-turnstile-response"]');
+    var cur = el ? el.parentElement : null;
+    for (var k = 0; k < 6 && cur; k++) {
+        var r = cur.getBoundingClientRect();
+        if (r.width > 100 && r.width < 600 && r.height > 30 && r.height < 140) return cur;
+        cur = cur.parentElement;
+    }
+    return null;
+}
+var hit = findWidget(document) || boxFromTokenInput();
+if (!hit) return null;
+var hr = hit.getBoundingClientRect();
+return {cx: Math.round(hr.x + 30), cy: Math.round(hr.y + hr.height / 2)};
+"""
+
+
+def js(sb, script, default=None, errors=None):
+    try:
+        result = sb.execute_script(script)
+        return default if result is None else result
+    except Exception as exc:
+        if errors is not None:
+            errors.append(f"execute_script: {type(exc).__name__}: {exc}")
+        try:
+            result = sb.cdp.evaluate("(function(){ " + script + " })()")
+            return default if result is None else result
+        except Exception as exc2:
+            if errors is not None:
+                errors.append(f"cdp.evaluate: {type(exc2).__name__}: {exc2}")
+            return default
+
+
+def turnstile_token(sb):
+    token = js(sb, TURNSTILE_TOKEN_JS, "")
+    return token if isinstance(token, str) else ""
+
+
+def wait_turnstile_present(sb, timeout=10):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if js(sb, TURNSTILE_EXISTS_JS, False):
+            return True
+        time.sleep(1)
+    return False
+
+
+def _activate_window():
+    if os.name == "nt":
+        return
+    for cls in ["chrome", "chromium", "Chromium", "Chrome", "google-chrome"]:
+        try:
+            result = subprocess.run(["xdotool", "search", "--onlyvisible", "--class", cls],
+                                    capture_output=True, text=True, timeout=3)
+            wids = [w for w in result.stdout.strip().split("\n") if w.strip()]
+            if wids:
+                subprocess.run(["xdotool", "windowactivate", "--sync", wids[0]], timeout=3,
+                               stderr=subprocess.DEVNULL)
+                time.sleep(0.2)
+                return
+        except Exception:
+            pass
+    try:
+        subprocess.run(["xdotool", "getactivewindow", "windowactivate"], timeout=3,
+                       stderr=subprocess.DEVNULL)
+    except Exception:
+        pass
+
+
+def _windows_mouse_click(x, y):
+    try:
+        user32 = ctypes.windll.user32
+        user32.SetCursorPos(int(x), int(y))
+        time.sleep(0.08)
+        user32.mouse_event(0x0002, 0, 0, 0, 0)
+        time.sleep(0.03)
+        user32.mouse_event(0x0004, 0, 0, 0, 0)
+    except Exception:
+        pass
+
+
+def _xdotool_click(x, y):
+    if os.name == "nt":
+        _windows_mouse_click(x, y)
+        return
+    _activate_window()
+    try:
+        subprocess.run(["xdotool", "mousemove", "--sync", str(x), str(y)], timeout=3,
+                       stderr=subprocess.DEVNULL)
+        time.sleep(0.15)
+        subprocess.run(["xdotool", "click", "1"], timeout=2, stderr=subprocess.DEVNULL)
+    except Exception:
+        os.system(f"xdotool mousemove {x} {y} click 1 2>/dev/null")
+
+
+def click_turnstile(sb):
+    coords = None
+    deadline = time.time() + 8
+    while time.time() < deadline:
+        coords = js(sb, TS_COORDS_JS)
+        if coords:
+            break
+        time.sleep(1)
+    if coords:
+        try:
+            wi = js(sb, "return '' + (window.screenX || 0) + '|' + (window.screenY || 0) + '|' +"
+                        " window.outerHeight + '|' + window.innerHeight;", "")
+            parts = str(wi).split("|")
+            sx, sy = int(parts[0] or 0), int(parts[1] or 0)
+            bar = int(parts[2] or 800) - int(parts[3] or 768)
+            ax, ay = int(coords["cx"]) + sx, int(coords["cy"]) + sy + bar
+            log(f"🖱️ 底层点击 Turnstile ({ax}, {ay})")
+            _xdotool_click(ax, ay)
+            time.sleep(3)
+            return True
+        except Exception as exc:
+            log(f"⚠️ 底层点击失败: {exc}")
+    try:
+        if hasattr(sb, "cdp") and hasattr(sb.cdp, "click_captcha"):
+            log("🖱️ 兜底调用 cdp.click_captcha")
+            sb.cdp.click_captcha()
+            return True
+    except Exception as exc:
+        log(f"⚠️ click_captcha 出错: {exc}")
+    return False
+
+
+def solve_turnstile(sb, timeout=90, first_wait=8):
+    if turnstile_token(sb):
+        return True
+    deadline = time.time() + timeout
+    next_click = time.time() + first_wait
+    clicks = 0
+    while time.time() < deadline:
+        if turnstile_token(sb):
+            log("✅ Turnstile 已通过")
+            return True
+        if time.time() >= next_click:
+            clicks += 1
+            log(f"🖱️ 第 {clicks} 次点击 Turnstile")
+            click_turnstile(sb)
+            next_click = time.time() + 10 + random.uniform(0, 3)
+        time.sleep(2)
+    return bool(turnstile_token(sb))
+
+
+def browser_login():
+    from seleniumbase import SB
+
+    log("🌐 启动浏览器兜底登录 (Clerk)")
+    kwargs = {"uc": True, "headless": HEADLESS, "locale_code": "en-US"}
+    if IS_PROXY:
+        kwargs["proxy"] = PROXY_SERVER
+
+    with SB(**kwargs) as sb:
+        try:
+            sb.open(f"{BASE_URL}/auth/login")
+            sb.wait_for_ready_state_complete()
+            sb.sleep(4)
+
+            if sb.is_element_present("#identifier-field"):
+                log("📧 填写邮箱...")
+                sb.type("#identifier-field", EMAIL)
+                sb.sleep(1)
+                if sb.is_element_present("#password-field"):
+                    log("🔑 填写密码...")
+                    sb.type("#password-field", PASSWORD)
+                sb.sleep(1)
+                if wait_turnstile_present(sb, timeout=6):
+                    if not solve_turnstile(sb):
+                        log("⚠️ Turnstile 未通过，继续尝试提交")
+                try:
+                    sb.click('button:contains("Continue")', timeout=8)
+                except Exception:
+                    sb.click('button[type="submit"]', timeout=8)
+            else:
+                log("↪️ 切换到面板账号密码表单")
+                sb.click('button:contains("panel username")', timeout=8)
+                sb.sleep(2)
+                sb.type("#user", EMAIL)
+                sb.type("#password", PASSWORD)
+                sb.click('button:contains("Sign in")', timeout=8)
+
+            deadline = time.time() + 120
+            while time.time() < deadline:
+                if wait_turnstile_present(sb, timeout=2):
+                    solve_turnstile(sb, timeout=45)
+                url = sb.get_current_url() or ""
+                if "/auth/" not in url and "panel.enzonic.com" in url:
+                    break
+                if sb.is_element_present("text:Invalid") or sb.is_element_present("text:incorrect"):
+                    break
+                sb.sleep(3)
+
+            sb.sleep(2)
+            cookies = sb.driver.get_cookies() or []
+            log(f"🍪 浏览器登录结束，URL: {sb.get_current_url()}")
+            return cookies
+        except Exception as exc:
+            log(f"❌ 浏览器登录异常: {type(exc).__name__}: {str(exc)[:200]}")
+            return []
+
+
+# ---------------- 主流程 ----------------
+
+def renew_one(panel, server):
+    uuid = server.get("uuid")
+    name = server.get("name") or server.get("identifier") or uuid
+    ident = server.get("identifier") or (uuid or "")[:8]
+    lines = [f"🖥 <b>{name}</b> <code>{ident}</code>"]
+
+    status = panel.bot_status(uuid)
+    if status is None:
+        lines.append("ℹ️ 状态: 非免费应用，跳过")
+        return lines, False
+
+    renewal = status.get("renewal") or {}
+    state = renewal.get("state")
+    before = renewal.get("expires_at")
+
+    if state == "exempt":
+        lines.append("♾ 状态: 免签（Always On），无需续期")
+        lines.append(f"⏱ 到期时间: {fmt_dt(before)}")
+        return lines, False
+
+    if not renewal.get("can_renew"):
+        lines.append("⏳ 状态: 冷却中，未到续期时间")
+        lines.append(f"⏱ 到期时间: {fmt_dt(before)}")
+        lines.append(f"🔁 下次可续期: {fmt_dt(renewal.get('next_renew_at'))}")
+        return lines, False
+
+    token = renewal.get("renew_token")
+    if not token:
+        for _ in range(3):
+            time.sleep(3)
+            status = panel.bot_status(uuid) or {}
+            renewal = status.get("renewal") or {}
+            token = renewal.get("renew_token")
+            if token:
+                break
+    if not token:
+        lines.append("❌ 状态: 可续期但未拿到 renew_token")
+        return lines, True
+
+    dwell = int(renewal.get("min_dwell_seconds") or 3) + 2
+    log(f"⏳ {name}: 等待 {dwell}s 后提交续期")
+    time.sleep(dwell)
+
+    try:
+        result = panel.renew(uuid, token)
+    except PanelError as exc:
+        reason = exc.payload.get("reason")
+        if reason == "cooldown":
+            lines.append("⏳ 状态: 冷却中（服务端判定）")
+            lines.append(f"⏱ 到期时间: {fmt_dt(before)}")
+            lines.append(f"🔁 下次可续期: {fmt_dt(exc.payload.get('next_renew_at'))}")
+            return lines, False
+        if reason == "api_key_not_allowed":
+            lines.append("❌ 状态: 该会话不允许 API 续期，请用浏览器登录")
+            return lines, True
+        lines.append(f"❌ 状态: 续期失败 - {exc}")
+        return lines, True
+
+    after = result.get("expires_at")
+    next_at = result.get("next_renew_at")
+    try:
+        fresh = panel.bot_status(uuid) or {}
+        fresh_renewal = fresh.get("renewal") or {}
+        after = fresh_renewal.get("expires_at") or after
+        next_at = fresh_renewal.get("next_renew_at") or next_at
+        left = fresh_renewal.get("seconds_left")
+    except Exception:
+        left = None
+
+    if result.get("start"):
+        lines.append("✅ 状态: 已恢复并续期成功")
+    else:
+        lines.append("✅ 状态: 续期成功")
+    lines.append(f"⏱ 续期前到期: {fmt_dt(before)}")
+    lines.append(f"⏱ 续期后到期: {fmt_dt(after)}")
+    if left is not None:
+        lines.append(f"⏳ 剩余: {fmt_left(left)}")
+    lines.append(f"🔁 下次可续期: {fmt_dt(next_at)}")
+    return lines, False
+
+
+def main():
+    log("#" * 25)
+    log("   Enzonic 自动续期")
+    log("#" * 25)
+
+    if not (EMAIL and PASSWORD):
+        log("ℹ️ 未配置 EMAIL 和 PASSWORD, 脚本终止。")
+        sys.exit(1)
+
+    if IS_PROXY:
+        log(f"🔗 挂载代理: {PROXY_SERVER}")
+    else:
+        log("🍭 未使用代理，直连访问")
+
+    panel = Panel()
+
+    logged_in = panel.check_session()
+
+    if not logged_in:
+        if panel.login_classic():
+            logged_in = panel.check_session()
+
+    if not logged_in:
+        cookies = browser_login()
+        if cookies:
+            panel.apply_cookies(cookies)
+            logged_in = panel.check_session()
+
+    if not logged_in:
+        log("❌ 登录失败")
+        report("登录失败", ["❌ 状态: 登录失败，请检查账号密码"])
+        sys.exit(1)
+
+    log("✅ 已登录 Enzonic 面板")
+
+    try:
+        servers = panel.servers()
+    except Exception as exc:
+        log(f"❌ 获取服务器列表失败: {exc}")
+        report("获取服务器失败", [f"❌ 状态: {exc}"])
+        sys.exit(1)
+
+    targets = []
+    for server in servers:
+        bot = server.get("discord_bot") or {}
+        if not bot.get("renewal"):
+            continue
+        targets.append(server)
+
+    log(f"🔎 共 {len(servers)} 台服务器，其中 {len(targets)} 台需要续期检查")
+
+    if not targets:
+        report("无续期目标", ["ℹ️ 状态: 未找到可续期的免费应用"])
+        return
+
+    blocks, failed = [], False
+    for server in targets:
+        try:
+            lines, is_fail = renew_one(panel, server)
+        except Exception as exc:
+            name = server.get("name") or server.get("uuid")
+            lines, is_fail = [f"🖥 <b>{name}</b>", f"❌ 状态: 处理异常 - {type(exc).__name__}: {str(exc)[:150]}"], True
+        blocks.append("\n".join(lines))
+        failed = failed or is_fail
+
+    report("续期结果", blocks)
+    log("🏁 脚本执行完毕")
+    if failed:
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
