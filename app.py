@@ -20,6 +20,7 @@ EMAIL         = os.environ.get("EMAIL") or ""           # 邮箱必填，登录�
 PASSWORD      = os.environ.get("PASSWORD") or ""        # 登录密码必填
 TG_CHAT_ID    = os.environ.get("TG_CHAT_ID") or ""      # TG chat id,不填写不通知，需和bot token一起填写生效
 TG_BOT_TOKEN  = os.environ.get("TG_BOT_TOKEN") or ""    # TG bot token
+CLERK_CLIENT  = os.environ.get("CLERK_CLIENT") or ""    # Clerk __client cookie，可选；配置后免密码免验证码
 
 IS_PROXY     = os.environ.get("IS_PROXY", "false").lower() == "true"
 PROXY_SERVER = os.environ.get("PROXY_SERVER", "").strip() or "http://127.0.0.1:1080"
@@ -118,6 +119,12 @@ def report(title, blocks):
     send_telegram(text)
 
 
+def current_ip():
+    proxies = {"http": PROXY_SERVER, "https": PROXY_SERVER} if IS_PROXY else None
+    resp = requests.get("https://api.ipify.org", timeout=15, proxies=proxies)
+    return resp.text.strip()
+
+
 class PanelError(Exception):
     def __init__(self, message, status=None, payload=None):
         super().__init__(message)
@@ -176,7 +183,7 @@ class Panel:
             log(f"⚠️ 会话检查失败: {exc}")
             return False
         if resp.status_code != 200:
-            log(f"⚠️ 会话检查返回 HTTP {resp.status_code}")
+            log(f"ℹ️ 会话检查: HTTP {resp.status_code}")
             return False
         try:
             data = resp.json()
@@ -185,16 +192,55 @@ class Panel:
         return isinstance(data, dict) and data.get("object") == "list"
 
     def login_clerk(self):
-        log("🔐 使用 Clerk 账号登录 (sign_ins → touch → /auth/clerk)")
-        clerk = requests.Session()
-        clerk.headers.update({
-            "User-Agent": UA,
-            "Accept": "application/json",
-            "Origin": BASE_URL,
-            "Referer": f"{BASE_URL}/login",
-        })
-        if IS_PROXY:
-            clerk.proxies = {"http": PROXY_SERVER, "https": PROXY_SERVER}
+        if CLERK_CLIENT:
+            if self.login_clerk_client():
+                return True
+            log("⚠️ 客户端凭证登录失败，回退账号密码登录")
+        return self.login_clerk_password()
+
+    def login_clerk_client(self):
+        log("🔐 使用 Clerk 客户端凭证登录")
+        clerk = self._clerk_session()
+        clerk.cookies.set("__client", CLERK_CLIENT, domain="clerk.enzonic.com", path="/")
+
+        try:
+            resp = clerk.get(f"{CLERK_URL}/v1/client?{CLERK_QS}")
+        except Exception as exc:
+            log(f"❌ 读取 Clerk client 异常: {exc}")
+            return False
+        try:
+            client = (resp.json() or {}).get("response") or {}
+        except Exception:
+            log(f"❌ 读取 Clerk client 返回非 JSON (HTTP {resp.status_code}): {resp.text[:160]}")
+            return False
+
+        if resp.status_code >= 400 or client.get("object") != "client":
+            log(f"❌ Clerk 客户端凭证无效 (HTTP {resp.status_code})")
+            return False
+
+        sessions = client.get("sessions") or []
+        active = [item for item in sessions if item.get("status") == "active"]
+        sid = client.get("last_active_session_id") or ""
+        if sid and not any(item.get("id") == sid for item in active):
+            sid = ""
+        if not sid:
+            sid = active[0].get("id") if active else ""
+        if not sid:
+            log("❌ Clerk 客户端下没有活跃会话，凭证已失效，请重新导出 __client")
+            return False
+
+        session = next((item for item in active if item.get("id") == sid), {})
+        user = session.get("user") or {}
+        log(f"✅ 复用 Clerk 会话 {sid[:14]}...")
+
+        token = self._clerk_token(clerk, sid)
+        if not token:
+            return False
+        return self._clerk_exchange(sid, user, token)
+
+    def login_clerk_password(self):
+        log("🔐 使用 Clerk 账号密码登录")
+        clerk = self._clerk_session()
 
         try:
             resp = clerk.post(
@@ -217,8 +263,10 @@ class Panel:
         if resp.status_code >= 400 or status != "complete" or not sid:
             detail = attempt.get("status") or data.get("errors") or data.get("message") or ""
             log(f"❌ Clerk 校验失败 (HTTP {resp.status_code}, status={status}): {str(detail)[:160]}")
+            if status in ("needs_client_trust", "needs_second_factor", "needs_new_password"):
+                log("ℹ️ 当前设备未受信任，需要邮箱验证码；请配置 CLERK_CLIENT 复用已信任设备")
             return False
-        log(f"✅ Clerk 密码校验通过 (session {sid[:14]}...)")
+        log("✅ 密码校验通过")
 
         user = {}
         try:
@@ -230,12 +278,30 @@ class Panel:
         except Exception as exc:
             log(f"⚠️ Clerk 会话激活异常: {exc}")
 
+        token = self._clerk_token(clerk, sid)
+        if not token:
+            return False
+        return self._clerk_exchange(sid, user, token)
+
+    def _clerk_session(self):
+        clerk = requests.Session()
+        clerk.headers.update({
+            "User-Agent": UA,
+            "Accept": "application/json",
+            "Origin": BASE_URL,
+            "Referer": f"{BASE_URL}/",
+        })
+        if IS_PROXY:
+            clerk.proxies = {"http": PROXY_SERVER, "https": PROXY_SERVER}
+        return clerk
+
+    def _clerk_token(self, clerk, sid):
         token = ""
         for url in (f"{CLERK_URL}/v1/client/sessions/{sid}/tokens?{CLERK_QS}",
                     f"{CLERK_URL}/v1/client/sessions/{sid}/tokens"):
             try:
-                tr = clerk.post(url, data={})
-                body = tr.json() if tr.content else {}
+                resp = clerk.post(url, data={})
+                body = resp.json() if resp.content else {}
             except Exception as exc:
                 log(f"⚠️ 获取 Clerk token 异常: {exc}")
                 continue
@@ -244,11 +310,13 @@ class Panel:
                 break
         if not token:
             log("❌ 未能获取 Clerk session token")
-            return False
-        log(f"🎫 已获取 Clerk token ({len(token)} 字符)")
+            return ""
+        log("🎫 获取 Clerk token 成功")
+        return token
 
+    def _clerk_exchange(self, sid, user, token):
         payload = {
-            "userId": user.get("id") or attempt.get("user_id") or "",
+            "userId": user.get("id") or "",
             "sessionId": sid,
             "email": EMAIL,
             "firstName": user.get("first_name") or "",
@@ -258,7 +326,7 @@ class Panel:
         }
         try:
             self.get("/sanctum/csrf-cookie")
-            resp2 = self.post(
+            resp = self.post(
                 "/auth/clerk", payload,
                 headers={"X-Device-Fingerprint": "fp_" + secrets.token_hex(16)},
             )
@@ -267,21 +335,21 @@ class Panel:
             return False
 
         try:
-            body = resp2.json()
+            body = resp.json()
         except Exception:
-            log(f"❌ /auth/clerk 返回非 JSON (HTTP {resp2.status_code}): {resp2.text[:160]}")
+            log(f"❌ /auth/clerk 返回非 JSON (HTTP {resp.status_code}): {resp.text[:160]}")
             return False
 
         ok = bool(body.get("complete") or (body.get("data") or {}).get("complete"))
-        if resp2.status_code >= 400 or not ok:
+        if resp.status_code >= 400 or not ok:
             detail = body.get("message") or body.get("error") or body.get("errors") or ""
-            log(f"❌ /auth/clerk 换取会话失败 (HTTP {resp2.status_code}): {str(detail)[:160]}")
+            log(f"❌ /auth/clerk 换取会话失败 (HTTP {resp.status_code}): {str(detail)[:160]}")
             return False
-        log("✅ Clerk 登录成功，已换取面板会话")
+        log("✅ Clerk 登录成功")
         return True
 
     def login_classic(self):
-        log("🔐 使用面板账号密码登录 (POST /auth/login)")
+        log("🔐 使用面板账号密码登录")
         try:
             self.get("/sanctum/csrf-cookie")
             resp = self.post("/auth/login", {"user": EMAIL, "password": PASSWORD})
@@ -427,31 +495,13 @@ def wait_turnstile_present(sb, timeout=10):
     return False
 
 
-SHOT_STATE_JS = """
-var inputs = [];
-var list = document.querySelectorAll('input');
-for (var i = 0; i < list.length; i++) {
-    var e = list[i];
-    inputs.push((e.id || e.name || '?') + '/' + e.type + '/' + (e.offsetParent !== null ? 'vis' : 'hid'));
-}
-var btns = [];
-var bs = document.querySelectorAll('button');
-for (var j = 0; j < bs.length && j < 12; j++) {
-    var t = (bs[j].innerText || '').replace(/\\s+/g, ' ').trim();
-    if (t) btns.push(t.slice(0, 24));
-}
-var body = (document.body.innerText || '').replace(/\\s+/g, ' ').slice(0, 180);
-return location.pathname + ' | in:' + inputs.join(',') + ' | btn:' + btns.join(',') + ' | ' + body;
-"""
-
-
 def shot(sb, tag):
-    """保存调试截图，并把当前页面状态打进日志；失败不影响主流程。"""
+    """保存调试截图；失败不影响主流程。"""
     try:
         os.makedirs(DEBUG_DIR, exist_ok=True)
         path = os.path.abspath(os.path.join(DEBUG_DIR, f"{tag}.png"))
         sb.driver.save_screenshot(path)
-        log(f"📸 {tag}: {js(sb, SHOT_STATE_JS, '')}")
+        log(f"📸 {tag}")
         return path
     except Exception as exc:
         log(f"⚠️ 截图失败({tag}): {type(exc).__name__}: {str(exc)[:120]}")
@@ -588,13 +638,14 @@ return false;
 def browser_login():
     from seleniumbase import SB
 
-    log("🌐 启动浏览器兜底登录 (Clerk)")
+    log("🚀 启动浏览器...")
     kwargs = {"uc": True, "headless": HEADLESS, "locale_code": "en-US"}
     if IS_PROXY:
         kwargs["proxy"] = PROXY_SERVER
 
     with SB(**kwargs) as sb:
         try:
+            log(f"🌐 访问 {BASE_URL}/auth/login")
             sb.open(f"{BASE_URL}/auth/login")
             sb.wait_for_ready_state_complete()
             sb.sleep(4)
@@ -617,7 +668,8 @@ def browser_login():
                     else:
                         log("⚠️ 密码框不可见，改用 JS 注入")
                         try:
-                            sb.execute_script(FILL_PASS_JS, PASSWORD)
+                            filled = sb.execute_script(FILL_PASS_JS, PASSWORD)
+                            log(f"🖊️ JS 注入密码 {filled} 字符")
                         except Exception as exc:
                             log(f"⚠️ JS 注入密码失败: {exc}")
                     sb.sleep(1)
@@ -690,11 +742,13 @@ def renew_one(panel, server):
     before = renewal.get("expires_at")
 
     if state == "exempt":
+        log(f"♾ {name}: 免签，无需续期")
         lines.append("♾ 状态: 免签（Always On），无需续期")
         lines.append(f"⏱ 到期时间: {fmt_dt(before)}")
         return lines, False
 
     if not renewal.get("can_renew"):
+        log(f"⏳ {name}: 冷却中，下次 {fmt_dt(renewal.get('next_renew_at'))}")
         lines.append("⏳ 状态: 冷却中，未到续期时间")
         lines.append(f"⏱ 到期时间: {fmt_dt(before)}")
         lines.append(f"🔁 下次可续期: {fmt_dt(renewal.get('next_renew_at'))}")
@@ -710,6 +764,7 @@ def renew_one(panel, server):
             if token:
                 break
     if not token:
+        log(f"❌ {name}: 未拿到 renew_token")
         lines.append("❌ 状态: 可续期但未拿到 renew_token")
         return lines, True
 
@@ -743,6 +798,7 @@ def renew_one(panel, server):
     except Exception:
         left = None
 
+    log(f"✅ {name}: 续期成功 {fmt_dt(before)} → {fmt_dt(after)}")
     if result.get("start"):
         lines.append("✅ 状态: 已恢复并续期成功")
     else:
@@ -760,14 +816,23 @@ def main():
     log("   Enzonic 自动续期")
     log("#" * 25)
 
-    if not (EMAIL and PASSWORD):
-        log("ℹ️ 未配置 EMAIL 和 PASSWORD, 脚本终止。")
+    if not EMAIL:
+        log("ℹ️ 未配置 EMAIL, 脚本终止。")
+        sys.exit(1)
+
+    if not (PASSWORD or CLERK_CLIENT):
+        log("ℹ️ 未配置 PASSWORD 或 CLERK_CLIENT, 脚本终止。")
         sys.exit(1)
 
     if IS_PROXY:
         log(f"🔗 挂载代理: {PROXY_SERVER}")
     else:
         log("🍭 未使用代理，直连访问")
+
+    try:
+        log(f"📍 当前出口IP: {current_ip()}")
+    except Exception as exc:
+        log(f"⚠️ 获取出口 IP 失败: {exc}")
 
     panel = Panel()
 
