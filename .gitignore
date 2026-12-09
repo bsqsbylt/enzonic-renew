@@ -1,9 +1,0 @@
-as/
-__pycache__/
-*.pyc
-screenshots/
-storage-state*.json
-slim-storage-state.json
-auth-state*.json
-.Secrets
-debug/
