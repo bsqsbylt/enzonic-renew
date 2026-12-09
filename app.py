@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
-import os, re, sys, json, time, random, ctypes, subprocess, datetime, urllib.parse
+import os, re, sys, json, time, random, ctypes, secrets, subprocess, datetime, urllib.parse
 import requests
 
 for _stream in (sys.stdout, sys.stderr):
@@ -12,6 +12,8 @@ for _stream in (sys.stdout, sys.stderr):
             pass
 
 BASE_URL = "https://panel.enzonic.com"
+CLERK_URL = "https://clerk.enzonic.com"
+CLERK_QS = "__clerk_api_version=2026-11-18&_clerk_js_version=6.50.1"
 
 # 环境变量配置(可以直接私库在双引号里填写)
 EMAIL         = os.environ.get("EMAIL") or ""           # 邮箱必填，登录和通知使用
@@ -181,6 +183,102 @@ class Panel:
         except Exception:
             return False
         return isinstance(data, dict) and data.get("object") == "list"
+
+    def login_clerk(self):
+        log("🔐 使用 Clerk 账号登录 (sign_ins → touch → /auth/clerk)")
+        clerk = requests.Session()
+        clerk.headers.update({
+            "User-Agent": UA,
+            "Accept": "application/json",
+            "Origin": BASE_URL,
+            "Referer": f"{BASE_URL}/login",
+        })
+        if IS_PROXY:
+            clerk.proxies = {"http": PROXY_SERVER, "https": PROXY_SERVER}
+
+        try:
+            resp = clerk.post(
+                f"{CLERK_URL}/v1/client/sign_ins?{CLERK_QS}",
+                data={"identifier": EMAIL, "password": PASSWORD},
+            )
+        except Exception as exc:
+            log(f"❌ Clerk 校验请求异常: {exc}")
+            return False
+
+        try:
+            data = resp.json()
+        except Exception:
+            log(f"❌ Clerk 校验返回非 JSON (HTTP {resp.status_code}): {resp.text[:160]}")
+            return False
+
+        attempt = data.get("response") or {}
+        status = attempt.get("status")
+        sid = attempt.get("created_session_id")
+        if resp.status_code >= 400 or status != "complete" or not sid:
+            detail = attempt.get("status") or data.get("errors") or data.get("message") or ""
+            log(f"❌ Clerk 校验失败 (HTTP {resp.status_code}, status={status}): {str(detail)[:160]}")
+            return False
+        log(f"✅ Clerk 密码校验通过 (session {sid[:14]}...)")
+
+        user = {}
+        try:
+            touch = clerk.post(
+                f"{CLERK_URL}/v1/client/sessions/{sid}/touch?{CLERK_QS}",
+                data={"active_organization_id": "", "intent": "select_session"},
+            )
+            user = (touch.json().get("response") or {}).get("user") or {}
+        except Exception as exc:
+            log(f"⚠️ Clerk 会话激活异常: {exc}")
+
+        token = ""
+        for url in (f"{CLERK_URL}/v1/client/sessions/{sid}/tokens?{CLERK_QS}",
+                    f"{CLERK_URL}/v1/client/sessions/{sid}/tokens"):
+            try:
+                tr = clerk.post(url, data={})
+                body = tr.json() if tr.content else {}
+            except Exception as exc:
+                log(f"⚠️ 获取 Clerk token 异常: {exc}")
+                continue
+            token = body.get("jwt") or (body.get("response") or {}).get("jwt") or ""
+            if token:
+                break
+        if not token:
+            log("❌ 未能获取 Clerk session token")
+            return False
+        log(f"🎫 已获取 Clerk token ({len(token)} 字符)")
+
+        payload = {
+            "userId": user.get("id") or attempt.get("user_id") or "",
+            "sessionId": sid,
+            "email": EMAIL,
+            "firstName": user.get("first_name") or "",
+            "lastName": user.get("last_name") or "",
+            "username": user.get("username") or "",
+            "token": token,
+        }
+        try:
+            self.get("/sanctum/csrf-cookie")
+            resp2 = self.post(
+                "/auth/clerk", payload,
+                headers={"X-Device-Fingerprint": "fp_" + secrets.token_hex(16)},
+            )
+        except Exception as exc:
+            log(f"❌ /auth/clerk 请求异常: {exc}")
+            return False
+
+        try:
+            body = resp2.json()
+        except Exception:
+            log(f"❌ /auth/clerk 返回非 JSON (HTTP {resp2.status_code}): {resp2.text[:160]}")
+            return False
+
+        ok = bool(body.get("complete") or (body.get("data") or {}).get("complete"))
+        if resp2.status_code >= 400 or not ok:
+            detail = body.get("message") or body.get("error") or body.get("errors") or ""
+            log(f"❌ /auth/clerk 换取会话失败 (HTTP {resp2.status_code}): {str(detail)[:160]}")
+            return False
+        log("✅ Clerk 登录成功，已换取面板会话")
+        return True
 
     def login_classic(self):
         log("🔐 使用面板账号密码登录 (POST /auth/login)")
@@ -459,6 +557,27 @@ def solve_turnstile(sb, timeout=90, first_wait=8):
     return bool(turnstile_token(sb))
 
 
+FILL_PASS_JS = """
+var el = document.querySelector('#password-field');
+if (!el) return false;
+var setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+setter.call(el, arguments[0]);
+el.dispatchEvent(new Event('input', {bubbles: true}));
+el.dispatchEvent(new Event('change', {bubbles: true}));
+el.focus();
+return el.value.length;
+"""
+
+CLICK_CONTINUE_JS = """
+var bs = document.querySelectorAll('button');
+for (var i = 0; i < bs.length; i++) {
+    var t = (bs[i].innerText || '').replace(/\\s+/g, ' ').trim();
+    if (t === 'Continue') { bs[i].click(); return true; }
+}
+return false;
+"""
+
+
 def browser_login():
     from seleniumbase import SB
 
@@ -479,10 +598,24 @@ def browser_login():
                 sb.type("#identifier-field", EMAIL)
                 sb.sleep(1)
                 shot(sb, "02-email")
+                try:
+                    sb.press_keys("#identifier-field", "TAB")
+                except Exception:
+                    pass
+                deadline = time.time() + 10
+                while time.time() < deadline and not sb.is_element_present("#password-field"):
+                    sb.sleep(1)
                 if sb.is_element_present("#password-field"):
                     log("🔑 填写密码...")
                     shot(sb, "03-before-password")
-                    sb.type("#password-field", PASSWORD)
+                    if sb.is_element_visible("#password-field"):
+                        sb.type("#password-field", PASSWORD)
+                    else:
+                        log("⚠️ 密码框不可见，改用 JS 注入")
+                        try:
+                            sb.execute_script(FILL_PASS_JS, PASSWORD)
+                        except Exception as exc:
+                            log(f"⚠️ JS 注入密码失败: {exc}")
                     sb.sleep(1)
                     shot(sb, "03-password")
                 else:
@@ -491,10 +624,11 @@ def browser_login():
                 if wait_turnstile_present(sb, timeout=6):
                     if not solve_turnstile(sb):
                         log("⚠️ Turnstile 未通过，继续尝试提交")
-                try:
-                    sb.click('button:contains("Continue")', timeout=8)
-                except Exception:
-                    sb.click('button[type="submit"]', timeout=8)
+                if not js(sb, CLICK_CONTINUE_JS, False):
+                    try:
+                        sb.click('button[type="submit"]', timeout=8)
+                    except Exception:
+                        sb.click('button:contains("Continue")', timeout=8)
                 shot(sb, "04-submit")
             else:
                 log("↪️ 切换到面板账号密码表单")
@@ -634,6 +768,10 @@ def main():
     panel = Panel()
 
     logged_in = panel.check_session()
+
+    if not logged_in:
+        if panel.login_clerk():
+            logged_in = panel.check_session()
 
     if not logged_in:
         if panel.login_classic():
