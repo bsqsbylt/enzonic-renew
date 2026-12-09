@@ -568,6 +568,13 @@ el.focus();
 return el.value.length;
 """
 
+BLUR_IDENTIFIER_JS = """
+var el = document.querySelector('#identifier-field');
+if (!el) return false;
+el.blur();
+return true;
+"""
+
 CLICK_CONTINUE_JS = """
 var bs = document.querySelectorAll('button');
 for (var i = 0; i < bs.length; i++) {
@@ -598,10 +605,7 @@ def browser_login():
                 sb.type("#identifier-field", EMAIL)
                 sb.sleep(1)
                 shot(sb, "02-email")
-                try:
-                    sb.press_keys("#identifier-field", "TAB")
-                except Exception:
-                    pass
+                js(sb, BLUR_IDENTIFIER_JS, False)
                 deadline = time.time() + 10
                 while time.time() < deadline and not sb.is_element_present("#password-field"):
                     sb.sleep(1)
