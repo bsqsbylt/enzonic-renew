@@ -30,17 +30,12 @@ jobs:
           echo "$BODY" > /tmp/server.json
           STATUS=$(python3 -c "
           import json
-          d = json.load(open('/tmp/server.json'))
-          def find(o):
-              if isinstance(o, dict):
-                  for k in ('status','state'):
-                      v = o.get(k)
-                      if isinstance(v, str) and v: return v
-                  for v in o.values():
-                      r = find(v)
-                      if r: return r
-              return ''
-          print(find(d))" || echo "")
+          a = (json.load(open('/tmp/server.json')) or {}).get('attributes') or {}
+          if a.get('is_suspended'): print('suspended')
+          elif a.get('is_sleeping'): print('sleeping')
+          elif a.get('is_installing'): print('installing')
+          elif a: print('online')
+          else: print('')" || echo "")
           echo "status=$STATUS"
 
           case "$STATUS" in
