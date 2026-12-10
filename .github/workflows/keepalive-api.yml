@@ -20,29 +20,52 @@ jobs:
           BASE="https://panel.enzonic.com/api/client"
           AUTH="Authorization: Bearer $ENZONIC_API_KEY"
 
-          echo "== 1) 检查睡眠/运行状态 =="
-          curl -s -H "$AUTH" -H "Accept: application/json" \
-            "$BASE/servers/$SERVER/sleep" | tee /tmp/sleep.json
-          echo
-
-          STATUS=$(python3 -c "import json;d=json.load(open('/tmp/sleep.json'));print(d.get('status') or (d.get('data') or {}).get('status') or '')" 2>/dev/null || echo "")
+          echo "== 1) 读取服务器状态 =="
+          RESP=$(curl -s -w "\n%{http_code}" -H "$AUTH" -H "Accept: application/json" \
+            "$BASE/servers/$SERVER")
+          BODY=$(echo "$RESP" | head -n -1); CODE=$(echo "$RESP" | tail -n 1)
+          echo "$BODY"
+          echo "HTTP $CODE"
+          [ "$CODE" = "200" ] || { echo "❌ 读状态接口异常"; exit 1; }
+          echo "$BODY" > /tmp/server.json
+          STATUS=$(python3 -c "
+          import json
+          d = json.load(open('/tmp/server.json'))
+          def find(o):
+              if isinstance(o, dict):
+                  for k in ('status','state'):
+                      v = o.get(k)
+                      if isinstance(v, str) and v: return v
+                  for v in o.values():
+                      r = find(v)
+                      if r: return r
+              return ''
+          print(find(d))" || echo "")
           echo "status=$STATUS"
-          if [ "$STATUS" != "" ] && [ "$STATUS" != "online" ] && [ "$STATUS" != "running" ]; then
-            echo "== 服务器不在运行态，尝试唤醒 =="
-            curl -s -X POST -H "$AUTH" -H "Accept: application/json" \
-              "$BASE/servers/$SERVER/wake" || true
-            echo
-            sleep 20
-          fi
+
+          case "$STATUS" in
+            online|running|started) echo "服务器运行中" ;;
+            "") echo "⚠️ 状态字段未识别，继续保活（touch 本身即活动标记）" ;;
+            *)
+              echo "== 服务器状态为 $STATUS，尝试启动 =="
+              curl -s -X POST -H "$AUTH" -H "Accept: application/json" \
+                -H "Content-Type: application/json" \
+                -d '{"signal":"start"}' "$BASE/servers/$SERVER/power" || true
+              echo
+              sleep 25
+              ;;
+          esac
 
           echo "== 2) Keep awake (touch) =="
-          CODE=$(curl -s -w "\n%{http_code}" -X POST -H "$AUTH" -H "Accept: application/json" \
+          RESP=$(curl -s -w "\n%{http_code}" -X POST -H "$AUTH" -H "Accept: application/json" \
             "$BASE/billing/servers/$SERVER/touch")
-          echo "$CODE"
-          echo "$CODE" | grep -q '"success": *true' || { echo "❌ touch 未返回 success"; exit 1; }
+          BODY=$(echo "$RESP" | head -n -1); CODE=$(echo "$RESP" | tail -n 1)
+          echo "$BODY"
+          echo "HTTP $CODE"
+          [ "$CODE" = "200" ] || { echo "❌ touch 接口异常"; exit 1; }
+          echo "$BODY" | grep -q '"success": *true' || { echo "❌ touch 未返回 success"; exit 1; }
 
-          echo "== 3) 复核剩余在线时长 =="
-          curl -s -H "$AUTH" -H "Accept: application/json" \
-            "$BASE/servers/$SERVER/sleep"
+          echo "== 3) 复核服务器状态 =="
+          curl -s -H "$AUTH" -H "Accept: application/json" "$BASE/servers/$SERVER"
           echo
           echo "✅ 保活完成"
